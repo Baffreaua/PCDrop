@@ -15,7 +15,7 @@ Simply tap **Share → PCDrop** and your file is automatically transferred to yo
 
 > **Requires iOS 27 or later.** The shortcut stores its configuration with the *Store Content* action, which is only available from iOS 27.
 
-1. On your iPhone, tap: **[Install the PCDrop shortcut](https://www.icloud.com/shortcuts/9a3205845c9f4554887db40e45d01364)**
+1. On your iPhone, tap: **[Install the PCDrop shortcut](https://www.icloud.com/shortcuts/a21228c05f0045c290237aa9f0dc3ddf)**
 2. Tap **Add Shortcut**.
 3. Open PCDrop on your PC, click the QR code to reveal it, and scan it with the iPhone camera (only once per PC).
 
