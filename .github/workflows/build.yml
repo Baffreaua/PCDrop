@@ -22,7 +22,7 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Build exe
-        run: python -m PyInstaller --clean --noconfirm --onefile --noconsole --name PCDrop --add-data "logo;logo" --icon "logo/logo.ico" pcdrop.py --distpath .
+        run: python -m PyInstaller --clean --noconfirm --onefile --noconsole --name PCDrop --add-data "logo;logo" --icon "logo/logo.ico" --collect-all tkinterdnd2 pcdrop.py --distpath .
 
       - uses: actions/upload-artifact@v7
         with:

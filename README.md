@@ -6,17 +6,10 @@ Simply tap **Share → PCDrop** and your file is automatically transferred to yo
 
 ## Features
 
-- **Quick file transfer** — Send images, videos, documents and other files directly from your iPhone.
-- **Multiple files at once** — Share several files in one go and get a single confirmation notification.
-- **Open links on your PC** — Share a web page or a link and it opens in your PC's default browser.
-- **iOS Shortcuts integration** — Everything starts from the Share Sheet, nothing else to install on the iPhone.
-- **Automatic file type detection** — Files that arrive without an extension are recognized from their content (photos, videos, PDF, audio, ZIP...).
-- **Automatic language detection** — The interface follows the Windows language (English, French or Korean). Your choice is remembered.
-- **Local network transfer** — No cloud service required.
-- **Windows notifications** — Get notified when a file is received.
-- **Custom save location** — Choose where received files are stored.
-- **System tray support** — Keep PCDrop running in the background.
-- **Hidden QR code** — The setup QR code is blurred until you click it, and hides itself after 5 seconds.
+- **iPhone to PC** - Share any file, photo or link to your PC from the iOS Share Sheet.
+- **PC to iPhone** - Drag files onto the PCDrop window, then tap the PCDrop icon on your iPhone to get them.
+- **Local network only** - No cloud, no account, nothing to install on the iPhone except the shortcut.
+- **Runs in the background** - PCDrop stays in the system tray and notifies you when files arrive.
 
 ## iPhone Shortcut
 
@@ -28,6 +21,14 @@ Simply tap **Share → PCDrop** and your file is automatically transferred to yo
 
 Alternative: [download the `.shortcut` file](https://github.com/Baffreaua/PCDrop/raw/main/PCDrop.shortcut) and open it from the Files app.
 
+### Add PCDrop to your Home Screen
+
+A 1x1 icon on your Home Screen fetches all the files waiting on your PC in one tap.
+
+1. Open the **Shortcuts** app and long-press **PCDrop**.
+2. Tap **Share**, then **Add to Home Screen**.
+3. Tap **Add**.
+
 ## How It Works
 
 1. Launch PCDrop on your Windows PC.
@@ -35,6 +36,12 @@ Alternative: [download the `.shortcut` file](https://github.com/Baffreaua/PCDrop
 3. In the PCDrop window, click the QR code to reveal it, then scan it with your iPhone camera and approve the notifications.
 4. Open any image, file or link and tap **Share → PCDrop**.
 5. Files are transferred to your PC, and links are opened in your browser.
+
+To send files from your PC to your iPhone:
+
+1. Drag files or folders anywhere onto the PCDrop window. They wait in the list (click ✕ to remove one).
+2. On your iPhone, tap the **PCDrop** icon on your Home Screen (see above).
+3. The waiting files are downloaded: photos and videos to Photos, other files to *On My iPhone → Folder*.
 
 Both devices must be connected to the same local network (Wi-Fi or iPhone hotspot).
 
@@ -71,6 +78,8 @@ Clone the repository, open a terminal in the project folder and run:
 ```
 
 That's it! The script automatically installs all required Python dependencies and builds the executable.
+
+The next runs skip the dependency install and only rebuild, unless `requirements.txt` changed. To force a reinstall: `.\install.bat --deps`.
 
 Your executable will be available at:
 

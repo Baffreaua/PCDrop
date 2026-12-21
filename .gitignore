@@ -2,3 +2,4 @@
 /dist
 PCDrop.spec
 *.exe
+.deps-stamp

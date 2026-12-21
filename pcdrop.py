@@ -13,9 +13,11 @@ import sys
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 import uuid
 import webbrowser
 
+from ctypes import wintypes
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,6 +28,7 @@ import pystray
 import qrcode
 from PIL import Image, ImageDraw, ImageTk, ImageFilter
 from qrcode.image.pil import PilImage
+from tkinterdnd2 import DND_FILES, TkinterDnD
 
 
 APP_NAME = "PCDrop"
@@ -43,6 +46,8 @@ ACCENT_HOVER = "#6aa0ff"
 BTN = "#232733"
 BTN_HOVER = "#2c3140"
 
+TOP_MARGIN = 10
+
 MAX_UPLOAD = 4 * 1024 ** 3  # 4 GiB per file
 MIN_FREE_SPACE = 200 * 1024 ** 2  # keep 200 MiB free on the target disk
 
@@ -54,7 +59,54 @@ WINDOWS_RESERVED = {
 
 SAVE_LOCK = threading.Lock()
 
+# Files the iPhone shortcut saves to Photos (with their real MIME type,
+# so Shortcuts sees an image/video); everything else goes to Files.
+MEDIA_TYPES = {
+    "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
+    "gif": "image/gif", "heic": "image/heic", "heif": "image/heif",
+    "webp": "image/webp", "bmp": "image/bmp", "tif": "image/tiff",
+    "tiff": "image/tiff", "mp4": "video/mp4", "mov": "video/quicktime",
+    "m4v": "video/x-m4v",
+}
+
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+dwmapi = ctypes.WinDLL("dwmapi")
+
+user32.GetParent.argtypes = [wintypes.HWND]
+user32.GetParent.restype = wintypes.HWND
+user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowPos.argtypes = [
+    wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, wintypes.UINT,
+]
+dwmapi.DwmSetWindowAttribute.argtypes = [
+    wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD
+]
+kernel32.CreateEventW.argtypes = [
+    ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR
+]
+kernel32.CreateEventW.restype = wintypes.HANDLE
+kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.OpenEventW.restype = wintypes.HANDLE
+kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+GWL_STYLE = -16
+WS_MINIMIZEBOX = 0x00020000
+WS_MAXIMIZEBOX = 0x00010000
+SWP_FRAME_ONLY = 0x0027  # NOSIZE | NOMOVE | NOZORDER | FRAMECHANGED
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+DWMWA_CAPTION_COLOR = 35
+DWMWA_TEXT_COLOR = 36
+
+# A second launch signals this event so the running instance shows its window.
+SHOW_EVENT_NAME = "PCDropShowWindow"
 
 
 # ---------- Translations ----------
@@ -69,6 +121,10 @@ TRANSLATIONS = {
         "folder_title": "Dossier de réception",
         "received": "Fichier reçu",
         "port_changed": "Port modifié : rescannez le QR code depuis l'iPhone.",
+        "drop_hint": "Glissez des fichiers sur la fenêtre\npour les envoyer à l'iPhone",
+        "pending_none": "Aucun fichier prêt à l'envoi",
+        "pending_count": "{n} fichier(s) prêt(s) à l'envoi",
+        "all_sent": "✓ {n} fichier(s) envoyé(s) sur l'iPhone",
     },
     "en": {
         "open": "Open PCDrop",
@@ -79,6 +135,10 @@ TRANSLATIONS = {
         "folder_title": "Download folder",
         "received": "File received",
         "port_changed": "Port changed: scan the QR code again from your iPhone.",
+        "drop_hint": "Drop files on the window\nto send them to your iPhone",
+        "pending_none": "No file ready to send",
+        "pending_count": "{n} file(s) ready to send",
+        "all_sent": "✓ {n} file(s) sent to the iPhone",
     },
     "ko": {
         "open": "PCDrop 열기",
@@ -89,6 +149,10 @@ TRANSLATIONS = {
         "folder_title": "저장 폴더",
         "received": "파일 수신 완료",
         "port_changed": "포트가 변경되었습니다. iPhone에서 QR 코드를 다시 스캔하세요.",
+        "drop_hint": "창에 파일을 끌어다 놓으면\niPhone으로 보낼 수 있습니다",
+        "pending_none": "보낼 파일 없음",
+        "pending_count": "보낼 파일 {n}개",
+        "all_sent": "✓ iPhone으로 파일 {n}개를 보냈습니다",
     },
 }
 
@@ -393,6 +457,73 @@ def strip_multipart(path, content_type):
     path.unlink()
     return dst
 
+
+class Outbox:
+    """Files waiting to be fetched by the iPhone shortcut."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.items = {}
+
+    def add(self, paths):
+        files = []
+
+        for p in map(Path, paths):
+            if p.is_dir():
+                files.extend(f for f in sorted(p.rglob("*")) if f.is_file())
+            elif p.is_file():
+                files.append(p)
+
+        added = 0
+
+        with self.lock:
+            queued = {item["path"] for item in self.items.values()}
+
+            for f in files:
+                path = str(f.resolve())
+
+                if path in queued:
+                    continue
+
+                file_id = secrets.token_hex(6)
+                ext = f.suffix.lower().lstrip(".")
+
+                self.items[file_id] = {
+                    "id": file_id,
+                    "name": f.name,
+                    "kind": "media" if ext in MEDIA_TYPES else "file",
+                    "mime": MEDIA_TYPES.get(ext, "application/octet-stream"),
+                    "path": path,
+                }
+                queued.add(path)
+                added += 1
+
+        return added
+
+    def list(self):
+        with self.lock:
+            return [
+                {"id": i["id"], "name": i["name"], "kind": i["kind"]}
+                for i in self.items.values()
+            ]
+
+    def get(self, file_id):
+        with self.lock:
+            return self.items.get(file_id)
+
+    def remove(self, file_id):
+        with self.lock:
+            self.items.pop(file_id, None)
+
+    def clear(self):
+        with self.lock:
+            self.items.clear()
+
+    def __len__(self):
+        with self.lock:
+            return len(self.items)
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 60
 
@@ -518,16 +649,84 @@ class Handler(BaseHTTPRequestHandler):
         self.server.on_receive(final.name)
         self._reply(200)
 
+    def _handle_pending(self):
+        photos, documents = [], []
+
+        for item in self.server.outbox.list():
+            path = f"/file/{item['id']}/{quote(item['name'])}"
+            (photos if item["kind"] == "media" else documents).append(path)
+
+        body = json.dumps(
+            {"files": photos + documents, "photos": photos, "documents": documents}
+        ).encode()
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle_download(self, file_id):
+        outbox = self.server.outbox
+        item = outbox.get(file_id)
+
+        if not item:
+            return self._reply(404)
+
+        try:
+            f = open(item["path"], "rb")
+            size = os.fstat(f.fileno()).st_size
+        except OSError:
+            # The file was moved or deleted since it was queued.
+            outbox.remove(file_id)
+            self.server.on_sent(None)
+            return self._reply(404)
+
+        with f:
+            # Non-media files go as octet-stream: otherwise Shortcuts turns
+            # .json/.txt into a dictionary or plain text instead of a file.
+            self.send_response(200)
+            self.send_header("Content-Type", item["mime"])
+            self.send_header("Content-Length", str(size))
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            try:
+                shutil.copyfileobj(f, self.wfile, 65536)
+                self.wfile.flush()
+            except OSError:
+                return  # Interrupted: keep the file in the queue.
+
+        outbox.remove(file_id)
+        self.server.on_sent(item["name"])
+
+    def _authorized(self):
+        return hmac.compare_digest(
+            self.headers.get("X-Token", "").encode(),
+            self.server.token.encode(),
+        )
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+
+        if path != "/pending" and not path.startswith("/file/"):
+            return self._reply(404)
+
+        if not self._authorized():
+            return self._reply(401)
+
+        if path == "/pending":
+            return self._handle_pending()
+
+        # /file/<id>/<name>: the name is only there for Shortcuts.
+        return self._handle_download(path[len("/file/"):].split("/")[0])
+
     def do_POST(self):
         if self.path not in ("/upload", "/open"):
             return self._reply(404)
 
-        token = self.headers.get("X-Token", "")
-
-        if not hmac.compare_digest(
-            token.encode(),
-            self.server.token.encode(),
-        ):
+        if not self._authorized():
             return self._reply(401)
 
         if self.path == "/open":
@@ -537,10 +736,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class ReceiverServer:
-    def __init__(self, cfg, on_receive, on_port_change=None):
+    def __init__(self, cfg, on_receive, on_port_change=None, outbox=None, on_sent=None):
         self.cfg = cfg
         self.on_receive = on_receive
         self.on_port_change = on_port_change
+        self.outbox = outbox if outbox is not None else Outbox()
+        self.on_sent = on_sent or (lambda name: None)
         self.httpd = None
 
     def _bind(self):
@@ -573,6 +774,8 @@ class ReceiverServer:
         self.httpd.token = self.cfg["token"]
         self.httpd.cfg = self.cfg
         self.httpd.on_receive = self.on_receive
+        self.httpd.outbox = self.outbox
+        self.httpd.on_sent = self.on_sent
 
         threading.Thread(
             target=self.httpd.serve_forever,
@@ -638,10 +841,14 @@ class App:
         if self.language not in TRANSLATIONS:
             self.language = detect_system_language()
 
+        self.outbox = Outbox()
+
         self.server = ReceiverServer(
             self.cfg,
             lambda n: self.events.put(("received", n)),
             lambda: self.events.put(("port_changed", None)),
+            self.outbox,
+            lambda n: self.events.put(("sent", n)),
         )
         self.server.start()
 
@@ -652,14 +859,27 @@ class App:
         except Exception:
             pass
 
-        self.root = tk.Tk()
+        self.root = TkinterDnD.Tk()
         self.root.withdraw()
         self.root.title(APP_NAME)
-        self.root.configure(bg=BG)
+        # The border turns blue while files are dragged over the window.
+        self.root.configure(
+            bg=BG,
+            highlightthickness=3,
+            highlightbackground=BG,
+            highlightcolor=BG,
+        )
         self.root.resizable(False, False)
         self.root.protocol("WM_DELETE_WINDOW", self.root.withdraw)
 
         self._build_ui()
+
+        self.root.drop_target_register(DND_FILES)
+        self.root.dnd_bind("<<DropEnter>>", lambda e: self._set_drop_border(True))
+        self.root.dnd_bind("<<DropLeave>>", lambda e: self._set_drop_border(False))
+        self.root.dnd_bind("<<Drop>>", self._on_drop)
+
+        self._listen_show_requests()
 
         self.tray = pystray.Icon(
             APP_NAME,
@@ -693,12 +913,27 @@ class App:
         )
 
     def _build_ui(self):
-        w, h = 340, 655
 
-        x = (self.root.winfo_screenwidth() - w) // 2
-        y = (self.root.winfo_screenheight() - h) // 2
+        if self.logo is not None:
+            self.icon_photo = ImageTk.PhotoImage(
+                self.logo.resize((64, 64), Image.LANCZOS)
+            )
+            self.root.iconphoto(True, self.icon_photo)
 
-        self.root.geometry(f"{w}x{h}+{x}+{y}")
+            self.header_photo = ImageTk.PhotoImage(
+                self.logo.resize((76, 76), Image.LANCZOS)
+            )
+
+        left = tk.Frame(self.root, bg=BG)
+        left.pack(side="left", fill="y", pady=(TOP_MARGIN, 24))
+
+        right = tk.Frame(self.root, bg=BG)
+        right.pack(
+            side="left", fill="both", expand=True, padx=(0, 24), pady=(TOP_MARGIN, 24)
+        )
+
+        self._build_receive_column(left)
+        self._build_send_column(right)
 
         self.language_button = tk.Button(
             self.root,
@@ -715,39 +950,24 @@ class App:
             padx=12,
             pady=6,
         )
-        self.language_button.place(x=12, y=17)
+        self.refresh_qr()
 
-        if self.logo is not None:
-            self.icon_photo = ImageTk.PhotoImage(
-                self.logo.resize((64, 64), Image.LANCZOS)
-            )
-            self.root.iconphoto(True, self.icon_photo)
+        # Size the window to its content.
+        self.root.update_idletasks()
 
-            self.header_photo = ImageTk.PhotoImage(
-                self.logo.resize((76, 76), Image.LANCZOS)
-            )
+        w = 640
+        h = self.root.winfo_reqheight()
+        x = (self.root.winfo_screenwidth() - w) // 2
+        y = (self.root.winfo_screenheight() - h) // 2
 
-            tk.Label(
-                self.root,
-                image=self.header_photo,
-                bg=BG,
-                bd=0,
-            ).pack(pady=(19, 0))
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
 
-            title_pad = (6, 2)
-        else:
-            title_pad = (65, 2)
+        # Same top as the QR card and the logo.
+        self.language_button.place(relx=1.0, x=-24, y=TOP_MARGIN, anchor="ne")
 
-        tk.Label(
-            self.root,
-            text="PCDrop",
-            bg=BG,
-            fg=FG,
-            font=("Segoe UI", 20, "bold"),
-        ).pack(pady=title_pad)
-
-        card = tk.Frame(self.root, bg=CARD)
-        card.pack(pady=12, padx=24)
+    def _build_receive_column(self, parent):
+        card = tk.Frame(parent, bg=CARD)
+        card.pack(pady=(0, 12), padx=24)
 
         self.qr_label = tk.Label(card, bg="white", bd=0, cursor="hand2")
         self.qr_label.pack(padx=14, pady=14)
@@ -759,7 +979,7 @@ class App:
         self.qr_label.bind("<Button-1>", lambda event: self.toggle_qr())
 
         self.folder_label = tk.Label(
-            self.root,
+            parent,
             text="",
             bg=BG,
             fg=MUTED,
@@ -770,7 +990,7 @@ class App:
         self.folder_label.pack(pady=(0, 10))
 
         self.regenerate_button = flat_button(
-            self.root,
+            parent,
             self.t("regenerate"),
             self.regenerate,
             primary=True,
@@ -778,20 +998,101 @@ class App:
         self.regenerate_button.pack(fill="x", padx=24, pady=(0, 7))
 
         self.change_folder_button = flat_button(
-            self.root,
+            parent,
             self.t("change_folder"),
             self.choose_folder,
         )
         self.change_folder_button.pack(fill="x", padx=24, pady=(0, 7))
 
         self.open_folder_button = flat_button(
-            self.root,
+            parent,
             self.t("folder"),
             self.open_folder,
         )
         self.open_folder_button.pack(fill="x", padx=24)
 
-        self.refresh_qr()
+    def _build_send_column(self, parent):
+        if self.logo is not None:
+            tk.Label(parent, image=self.header_photo, bg=BG, bd=0).pack()
+
+        tk.Label(
+            parent,
+            text="PCDrop",
+            bg=BG,
+            fg=FG,
+            font=("Segoe UI", 20, "bold"),
+        ).pack(pady=(2, 0))
+
+        self.pending_label = tk.Label(
+            parent,
+            text="",
+            bg=BG,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.pending_label.pack(fill="x", pady=(10, 4))
+
+        box = self.list_box = tk.Frame(parent, bg=CARD)
+        box.pack(fill="both", expand=True)
+        self.toast = None
+        self.sent_count = 0
+        self.sent_timer = None
+
+        self.list_canvas = tk.Canvas(
+            box,
+            bg=CARD,
+            bd=0,
+            highlightthickness=0,
+            yscrollincrement=20,
+            height=1,  # the left column sets the window height
+        )
+        self.list_canvas.pack(fill="both", expand=True, padx=6, pady=6)
+
+        self.list_frame = tk.Frame(self.list_canvas, bg=CARD)
+        self.list_window = self.list_canvas.create_window(
+            0, 0, window=self.list_frame, anchor="nw"
+        )
+
+        self.list_frame.bind(
+            "<Configure>",
+            lambda e: self.list_canvas.configure(
+                scrollregion=self.list_canvas.bbox("all")
+            ),
+        )
+        self.list_canvas.bind(
+            "<Configure>",
+            lambda e: self.list_canvas.itemconfigure(self.list_window, width=e.width),
+        )
+        self.root.bind_all("<MouseWheel>", self._on_list_wheel)
+
+        self.empty_label = tk.Label(
+            box,
+            text=self.t("drop_hint"),
+            bg=CARD,
+            fg=MUTED,
+            font=("Segoe UI", 10),
+            justify="center",
+        )
+
+        self.list_font = tkfont.Font(family="Segoe UI", size=9)
+        self.refresh_outbox()
+
+    def _on_list_wheel(self, event):
+        if self.list_frame.winfo_height() > self.list_canvas.winfo_height():
+            self.list_canvas.yview_scroll(int(-event.delta / 120), "units")
+
+    def _ellipsize(self, text, max_px):
+        """Shorten a file name in the middle, keeping its extension."""
+        if self.list_font.measure(text) <= max_px:
+            return text
+
+        stem, ext = os.path.splitext(text)
+
+        while stem and self.list_font.measure(stem + "…" + ext) > max_px:
+            stem = stem[:-1]
+
+        return stem + "…" + ext
 
     def get_language_label(self):
         labels = {"fr": "FR", "en": "ENG", "ko": "KR"}
@@ -811,6 +1112,8 @@ class App:
         self.regenerate_button.config(text=self.t("regenerate"))
         self.change_folder_button.config(text=self.t("change_folder"))
         self.open_folder_button.config(text=self.t("folder"))
+        self.empty_label.config(text=self.t("drop_hint"))
+        self.refresh_outbox()
         self.language_button.config(text=self.get_language_label())
 
         self.tray.menu = self._tray_menu()
@@ -876,9 +1179,51 @@ class App:
 
         self.display_qr()
 
+    def _set_drop_border(self, active):
+        color = ACCENT if active else BG
+        self.root.configure(highlightbackground=color, highlightcolor=color)
+        return "copy"
+
+    def _on_drop(self, event):
+        self._set_drop_border(False)
+        self.add_files(self.root.tk.splitlist(event.data))
+        return "copy"
+
+    def _style_title_bar(self):
+        """Dark title bar blended with the window, with only the close button."""
+        hwnd = user32.GetParent(self.root.winfo_id())
+
+        style = user32.GetWindowLongPtrW(hwnd, GWL_STYLE)
+        user32.SetWindowLongPtrW(
+            hwnd, GWL_STYLE, style & ~(WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+        )
+
+        bg = int(BG[5:7] + BG[3:5] + BG[1:3], 16)  # COLORREF is 0x00BBGGRR
+
+        for attr, value in (
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, 1),
+            (DWMWA_CAPTION_COLOR, bg),
+            (DWMWA_TEXT_COLOR, bg),  # hide the title text
+        ):
+            v = ctypes.c_int(value)
+            dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), 4)
+
+        user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAME_ONLY)
+
+    def _listen_show_requests(self):
+        event = kernel32.CreateEventW(None, False, False, SHOW_EVENT_NAME)
+
+        def wait():
+            while kernel32.WaitForSingleObject(event, 0xFFFFFFFF) == 0:
+                self.events.put(("show", None))
+
+        threading.Thread(target=wait, daemon=True).start()
+
     def show(self):
         self.refresh_qr()
         self.root.deiconify()
+        self.root.update_idletasks()
+        self._style_title_bar()
         self.root.lift()
         self.root.attributes("-topmost", True)
         self.root.after(200, lambda: self.root.attributes("-topmost", False))
@@ -909,6 +1254,95 @@ class App:
             self.cfg["save_dir"] = str(Path(chosen))
             save_config(self.cfg)
             self.folder_label.config(text=self.cfg["save_dir"])
+
+    def _report_sent(self):
+        self.sent_timer = None
+
+        if not self.sent_count or len(self.outbox):
+            return
+
+        message = self.t("all_sent").format(n=self.sent_count)
+        self.sent_count = 0
+
+        if self.root.state() == "normal":
+            self.show_toast(message)
+        else:
+            try:
+                self.tray.notify(message, APP_NAME)
+            except Exception:
+                pass
+
+    def show_toast(self, message, duration=2000):
+        """Small popup at the bottom of the file list, gone after `duration` ms."""
+        if self.toast is not None:
+            self.toast.destroy()
+
+        self.toast = tk.Label(
+            self.list_box,
+            text=message,
+            bg=ACCENT,
+            fg="white",
+            font=("Segoe UI", 9, "bold"),
+            padx=14,
+            pady=7,
+        )
+        self.toast.place(relx=0.5, rely=1.0, y=-12, anchor="s")
+
+        toast = self.toast
+        self.root.after(duration, lambda: toast.destroy())
+
+    def add_files(self, paths):
+        self.outbox.add(paths)
+        self.refresh_outbox()
+
+    def remove_file(self, file_id):
+        self.outbox.remove(file_id)
+        self.refresh_outbox()
+
+    def refresh_outbox(self):
+        items = self.outbox.list()
+
+        for child in self.list_frame.winfo_children():
+            child.destroy()
+
+        for item in items:
+            row = tk.Frame(self.list_frame, bg=CARD)
+            row.pack(fill="x", pady=1)
+
+            close = tk.Label(
+                row,
+                text="✕",
+                bg=CARD,
+                fg=MUTED,
+                font=("Segoe UI", 9),
+                cursor="hand2",
+                padx=6,
+            )
+            close.pack(side="right")
+            close.bind("<Button-1>", lambda e, i=item["id"]: self.remove_file(i))
+            close.bind("<Enter>", lambda e, c=close: c.config(fg="#ff6b6b"))
+            close.bind("<Leave>", lambda e, c=close: c.config(fg=MUTED))
+
+            tk.Label(
+                row,
+                text=self._ellipsize(item["name"], 220),
+                bg=CARD,
+                fg=FG,
+                font=self.list_font,
+                anchor="w",
+            ).pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+        if items:
+            self.empty_label.place_forget()
+        else:
+            self.list_canvas.yview_moveto(0)
+            self.empty_label.place(relx=0.5, rely=0.5, anchor="center")
+
+        self.pending_label.config(
+            text=self.t("pending_count").format(n=len(items))
+            if items
+            else self.t("pending_none")
+        )
 
     def open_folder(self):
         d = Path(self.cfg["save_dir"])
@@ -945,6 +1379,21 @@ class App:
 
                     self.show()
 
+                elif kind == "add_files":
+                    self.add_files(data)
+
+                elif kind == "sent":
+                    self.refresh_outbox()
+
+                    if data:
+                        self.sent_count += 1
+
+                    # Wait a moment so files fetched in a row give one message.
+                    if self.sent_timer is not None:
+                        self.root.after_cancel(self.sent_timer)
+
+                    self.sent_timer = self.root.after(800, self._report_sent)
+
                 elif kind == "quit":
                     return self.quit()
 
@@ -965,8 +1414,17 @@ def already_running():
     return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
 
 
+def show_running_instance():
+    event = kernel32.OpenEventW(0x0002, False, SHOW_EVENT_NAME)  # EVENT_MODIFY_STATE
+
+    if event:
+        kernel32.SetEvent(event)
+        kernel32.CloseHandle(event)
+
+
 if __name__ == "__main__":
     if already_running():
+        show_running_instance()
         sys.exit(0)
 
     App().run()
