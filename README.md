@@ -15,9 +15,12 @@ Simply tap **Share → PCDrop** and your file is automatically transferred to yo
 
 > **Requires iOS 27 or later.** The shortcut stores its configuration with the *Store Content* action, which is only available from iOS 27.
 
-1. On your iPhone, tap: **[Install the PCDrop shortcut](https://www.icloud.com/shortcuts/a21228c05f0045c290237aa9f0dc3ddf)**
+1. On your iPhone, tap: **[Install the PCDrop shortcut](https://www.icloud.com/shortcuts/a4e957bbfefe42d689ea5ce3ac2f076e)**
 2. Tap **Add Shortcut**.
 3. Open PCDrop on your PC, click the QR code to reveal it, and scan it with the iPhone camera (only once per PC).
+4. Check the PC name in the alert and confirm the connection.
+
+> **Updating from v1.1 or older?** Install the new shortcut and scan the QR code again: the old shortcut no longer works with v1.2.
 
 Alternative: [download the `.shortcut` file](https://github.com/Baffreaua/PCDrop/raw/main/PCDrop.shortcut) and open it from the Files app.
 
@@ -51,7 +54,9 @@ Both devices must be connected to the same local network (Wi-Fi or iPhone hotspo
 - Some public or school Wi-Fi networks isolate devices from each other. If the transfer fails there, connect your PC to your iPhone's hotspot instead.
 - If you click **Regenerate** or reinstall PCDrop on a new PC, scan the QR code again to update the shortcut. PCDrop also tells you to rescan if its port is taken by another app at startup.
 - **Windows Firewall.** On first launch, allow PCDrop on **private networks**. If your Wi-Fi is set to *Public* in Windows, transfers are blocked: switch it to *Private* or allow PCDrop on public networks.
-- **Transfers are not encrypted.** Files and the pairing token travel over plain HTTP on your local network. On a shared or public Wi-Fi, someone on the same network could intercept them: prefer your home network or your iPhone's hotspot, and click **Regenerate** if in doubt.
+- **Files are not encrypted.** The pairing token is never sent over the network (each run uses a temporary signed code), but files travel over plain HTTP. On a shared or public Wi-Fi, someone on the same network could read them: prefer your home network or your iPhone's hotspot.
+- **Date and time.** The iPhone and the PC must be on time (automatic date and time), otherwise transfers are refused.
+- **Sending many photos.** iOS may block the shortcut when it shares a lot of items. To allow it: **Settings → Apps → Shortcuts → Advanced → Allow Sharing Large Amounts of Data**.
 - Each file is limited to 4 GB, and PCDrop refuses a file that would leave less than 200 MB free on the destination disk.
 
 ## Download
@@ -77,7 +82,7 @@ Clone the repository, open a terminal in the project folder and run:
 .\install.bat
 ```
 
-That's it! The script automatically installs all required Python dependencies and builds the executable.
+That's it ! The script automatically installs all required Python dependencies and builds the executable.
 
 The next runs skip the dependency install and only rebuild, unless `requirements.txt` changed. To force a reinstall: `.\install.bat --deps`.
 

@@ -5,8 +5,6 @@ echo ==============================
 echo       PCDrop Installer
 echo ==============================
 
-rem Dependencies are only (re)installed when requirements.txt changed since the
-rem last install, when they are missing, or with: install.bat --deps
 set NEED_DEPS=1
 if /I not "%~1"=="--deps" (
     if exist .deps-stamp fc /b requirements.txt .deps-stamp >nul 2>&1 && set NEED_DEPS=0
@@ -49,5 +47,5 @@ if exist build rmdir /S /Q build
 if exist PCDrop.spec del /F /Q PCDrop.spec
 
 echo.
-echo [3/3] Build completed!
+echo [3/3] Build completed !
 echo Executable: PCDrop.exe

@@ -1,4 +1,5 @@
 import ctypes
+import hashlib
 import hmac
 import json
 import locale
@@ -51,6 +52,9 @@ TOP_MARGIN = 10
 MAX_UPLOAD = 4 * 1024 ** 3  # 4 GiB per file
 MIN_FREE_SPACE = 200 * 1024 ** 2  # keep 200 MiB free on the target disk
 
+SIGN_MAX_AGE = 120  # seconds to use a new code
+SIGN_LIFETIME = 3600  # seconds a code stays valid for the same iPhone
+
 WINDOWS_RESERVED = {
     "CON", "PRN", "AUX", "NUL",
     *(f"COM{i}" for i in range(1, 10)),
@@ -59,8 +63,7 @@ WINDOWS_RESERVED = {
 
 SAVE_LOCK = threading.Lock()
 
-# Files the iPhone shortcut saves to Photos (with their real MIME type,
-# so Shortcuts sees an image/video); everything else goes to Files.
+# Extensions saved to Photos on the iPhone, the rest goes to Files
 MEDIA_TYPES = {
     "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
     "gif": "image/gif", "heic": "image/heic", "heif": "image/heif",
@@ -100,12 +103,11 @@ kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 GWL_STYLE = -16
 WS_MINIMIZEBOX = 0x00020000
 WS_MAXIMIZEBOX = 0x00010000
-SWP_FRAME_ONLY = 0x0027  # NOSIZE | NOMOVE | NOZORDER | FRAMECHANGED
+SWP_FRAME_ONLY = 0x0027
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_CAPTION_COLOR = 35
 DWMWA_TEXT_COLOR = 36
 
-# A second launch signals this event so the running instance shows its window.
 SHOW_EVENT_NAME = "PCDropShowWindow"
 
 
@@ -160,7 +162,6 @@ TRANSLATIONS = {
 # ---------- Language ----------
 
 def detect_system_language():
-    """Detect the Windows display language."""
     try:
         lang_id = kernel32.GetUserDefaultUILanguage()
         lang_code = locale.windows_locale.get(lang_id, "").lower()
@@ -190,7 +191,6 @@ def detect_system_language():
 
 
 def get_text(language, key):
-    """Return a translated string."""
     return TRANSLATIONS.get(language, TRANSLATIONS["en"]).get(
         key, TRANSLATIONS["en"].get(key, key)
     )
@@ -217,7 +217,6 @@ def default_save_dir():
 
 
 def find_logo():
-    """Load the application PNG logo from the logo folder."""
     bases = []
 
     if getattr(sys, "_MEIPASS", None):
@@ -316,7 +315,6 @@ def safe_filename(name):
 
 
 def add_missing_extension(name, ext):
-    """Append the extension sent by the shortcut if the name lacks it."""
     ext = re.sub(r"[^A-Za-z0-9]", "", ext or "").lower()
     current = Path(name).suffix.lower().lstrip(".")
 
@@ -330,7 +328,6 @@ def add_missing_extension(name, ext):
 
 
 def sniff_ext(path):
-    """Fallback: detect the file extension from its content."""
     try:
         with open(path, "rb") as f:
             h = f.read(32)
@@ -408,7 +405,6 @@ def unique_path(directory, name):
     return path
 
 def strip_multipart(path, content_type):
-    """Remove the multipart wrapper in place, keep only the file bytes."""
     m = re.search(r'boundary="?([^";]+)"?', content_type or "", re.I)
 
     if not m:
@@ -459,8 +455,6 @@ def strip_multipart(path, content_type):
 
 
 class Outbox:
-    """Files waiting to be fetched by the iPhone shortcut."""
-
     def __init__(self):
         self.lock = threading.Lock()
         self.items = {}
@@ -522,6 +516,47 @@ class Outbox:
     def __len__(self):
         with self.lock:
             return len(self.items)
+
+
+class Auth:
+    def __init__(self, token):
+        self.token = token
+        self.lock = threading.Lock()
+        self.codes = {}
+
+    def check(self, sent_time, nonce, sign, ip):
+        if not re.fullmatch(r"[0-9]+", nonce):
+            return False
+
+        text = self.token + sent_time + nonce
+        expected = hashlib.sha256(text.encode()).hexdigest()
+
+        if not hmac.compare_digest(sign.lower().encode(), expected.encode()):
+            return False
+
+        try:
+            sent_at = datetime.fromisoformat(sent_time).timestamp()
+        except ValueError:
+            return False
+
+        now = time.time()
+        age = abs(now - sent_at)
+
+        with self.lock:
+            if sign.lower() in self.codes:
+                same_ip = self.codes[sign.lower()][0] == ip
+                return same_ip and age < SIGN_LIFETIME
+
+            if age > SIGN_MAX_AGE:
+                return False
+
+            self.codes = {
+                code: (code_ip, date)
+                for code, (code_ip, date) in self.codes.items()
+                if now - date < SIGN_LIFETIME * 2
+            }
+            self.codes[sign.lower()] = (ip, now)
+            return True
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -678,14 +713,11 @@ class Handler(BaseHTTPRequestHandler):
             f = open(item["path"], "rb")
             size = os.fstat(f.fileno()).st_size
         except OSError:
-            # The file was moved or deleted since it was queued.
             outbox.remove(file_id)
             self.server.on_sent(None)
             return self._reply(404)
 
         with f:
-            # Non-media files go as octet-stream: otherwise Shortcuts turns
-            # .json/.txt into a dictionary or plain text instead of a file.
             self.send_response(200)
             self.send_header("Content-Type", item["mime"])
             self.send_header("Content-Length", str(size))
@@ -696,15 +728,17 @@ class Handler(BaseHTTPRequestHandler):
                 shutil.copyfileobj(f, self.wfile, 65536)
                 self.wfile.flush()
             except OSError:
-                return  # Interrupted: keep the file in the queue.
+                return
 
         outbox.remove(file_id)
         self.server.on_sent(item["name"])
 
     def _authorized(self):
-        return hmac.compare_digest(
-            self.headers.get("X-Token", "").encode(),
-            self.server.token.encode(),
+        return self.server.auth.check(
+            self.headers.get("X-Time", ""),
+            self.headers.get("X-Nonce", ""),
+            self.headers.get("X-Sign", ""),
+            self.client_address[0],
         )
 
     def do_GET(self):
@@ -719,7 +753,6 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/pending":
             return self._handle_pending()
 
-        # /file/<id>/<name>: the name is only there for Shortcuts.
         return self._handle_download(path[len("/file/"):].split("/")[0])
 
     def do_POST(self):
@@ -748,8 +781,6 @@ class ReceiverServer:
         return ThreadingHTTPServer(("0.0.0.0", self.cfg["port"]), Handler)
 
     def start(self):
-        # The saved port is what the iPhone shortcut knows: retry it first
-        # (it may still be held for a few seconds after a restart).
         for _ in range(5):
             try:
                 self.httpd = self._bind()
@@ -771,7 +802,7 @@ class ReceiverServer:
                 self.on_port_change()
 
         self.httpd.daemon_threads = True
-        self.httpd.token = self.cfg["token"]
+        self.httpd.auth = Auth(self.cfg["token"])
         self.httpd.cfg = self.cfg
         self.httpd.on_receive = self.on_receive
         self.httpd.outbox = self.outbox
@@ -862,7 +893,6 @@ class App:
         self.root = TkinterDnD.Tk()
         self.root.withdraw()
         self.root.title(APP_NAME)
-        # The border turns blue while files are dragged over the window.
         self.root.configure(
             bg=BG,
             highlightthickness=3,
@@ -913,7 +943,6 @@ class App:
         )
 
     def _build_ui(self):
-
         if self.logo is not None:
             self.icon_photo = ImageTk.PhotoImage(
                 self.logo.resize((64, 64), Image.LANCZOS)
@@ -952,7 +981,6 @@ class App:
         )
         self.refresh_qr()
 
-        # Size the window to its content.
         self.root.update_idletasks()
 
         w = 640
@@ -962,7 +990,6 @@ class App:
 
         self.root.geometry(f"{w}x{h}+{x}+{y}")
 
-        # Same top as the QR card and the logo.
         self.language_button.place(relx=1.0, x=-24, y=TOP_MARGIN, anchor="ne")
 
     def _build_receive_column(self, parent):
@@ -975,7 +1002,6 @@ class App:
         self.qr_visible = False
         self.qr_timer = None
 
-        # Clicking the QR code toggles its visibility.
         self.qr_label.bind("<Button-1>", lambda event: self.toggle_qr())
 
         self.folder_label = tk.Label(
@@ -1045,7 +1071,7 @@ class App:
             bd=0,
             highlightthickness=0,
             yscrollincrement=20,
-            height=1,  # the left column sets the window height
+            height=1,
         )
         self.list_canvas.pack(fill="both", expand=True, padx=6, pady=6)
 
@@ -1083,7 +1109,6 @@ class App:
             self.list_canvas.yview_scroll(int(-event.delta / 120), "units")
 
     def _ellipsize(self, text, max_px):
-        """Shorten a file name in the middle, keeping its extension."""
         if self.list_font.measure(text) <= max_px:
             return text
 
@@ -1099,7 +1124,6 @@ class App:
         return labels.get(self.language, "ENG")
 
     def change_language(self):
-        """Cycle through French, English and Korean."""
         languages = ["fr", "en", "ko"]
         current_index = languages.index(self.language)
         self.language = languages[(current_index + 1) % len(languages)]
@@ -1164,7 +1188,6 @@ class App:
         self.qr_visible = True
         self.display_qr()
 
-        # Automatically hide the QR code after 5 seconds.
         if self.qr_timer is not None:
             self.root.after_cancel(self.qr_timer)
 
@@ -1190,7 +1213,6 @@ class App:
         return "copy"
 
     def _style_title_bar(self):
-        """Dark title bar blended with the window, with only the close button."""
         hwnd = user32.GetParent(self.root.winfo_id())
 
         style = user32.GetWindowLongPtrW(hwnd, GWL_STYLE)
@@ -1198,12 +1220,12 @@ class App:
             hwnd, GWL_STYLE, style & ~(WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
         )
 
-        bg = int(BG[5:7] + BG[3:5] + BG[1:3], 16)  # COLORREF is 0x00BBGGRR
+        bg = int(BG[5:7] + BG[3:5] + BG[1:3], 16)
 
         for attr, value in (
             (DWMWA_USE_IMMERSIVE_DARK_MODE, 1),
             (DWMWA_CAPTION_COLOR, bg),
-            (DWMWA_TEXT_COLOR, bg),  # hide the title text
+            (DWMWA_TEXT_COLOR, bg),
         ):
             v = ctypes.c_int(value)
             dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), 4)
@@ -1273,7 +1295,6 @@ class App:
                 pass
 
     def show_toast(self, message, duration=2000):
-        """Small popup at the bottom of the file list, gone after `duration` ms."""
         if self.toast is not None:
             self.toast.destroy()
 
@@ -1388,7 +1409,6 @@ class App:
                     if data:
                         self.sent_count += 1
 
-                    # Wait a moment so files fetched in a row give one message.
                     if self.sent_timer is not None:
                         self.root.after_cancel(self.sent_timer)
 
@@ -1411,11 +1431,11 @@ class App:
 def already_running():
     global _instance_mutex
     _instance_mutex = kernel32.CreateMutexW(None, False, "PCDropSingleInstance")
-    return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+    return ctypes.get_last_error() == 183
 
 
 def show_running_instance():
-    event = kernel32.OpenEventW(0x0002, False, SHOW_EVENT_NAME)  # EVENT_MODIFY_STATE
+    event = kernel32.OpenEventW(0x0002, False, SHOW_EVENT_NAME)
 
     if event:
         kernel32.SetEvent(event)
